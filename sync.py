@@ -139,7 +139,7 @@ def assignment_id_for(kind, cid, pid):
 
 def scan(rows):
     out = {"today": TODAY, "new_A": [], "new_B": [], "mark_done": [], "cannot_check": [],
-           "report_excused_or_graded_unsubmitted": [], "date_mismatch": [], "edd_past_due_not_added": [], "needs_match": [],
+           "report_excused_or_graded_unsubmitted": [], "date_mismatch": [], "edd_past_due_not_added": [], "needs_match": [], "add_link": [],
            "errors": []}
     crs = courses()
     A = [r for r in rows if r["db"] == "A"]
@@ -215,21 +215,25 @@ def scan(rows):
                             sc = score(r["name"], a["name"]); d = ldate(a.get("due_at"))
                             if sc >= 0.3 or (r.get("due") and d == r["due"]):
                                 v, sub = verdict(a)
-                                pool.append({"key": f"assignment:{ccid}:{a['id']}", "title": a["name"].strip(), "course_name": cn,
+                                pool.append({"canvas_url": f"{BASE}/courses/{ccid}/assignments/{a['id']}", "title": a["name"].strip(), "course_name": cn,
                                              "due": d, "similarity": sc, "verdict": v, "submitted_at": sub})
                     pool.sort(key=lambda c: -(c["similarity"] + (0.3 if r.get("due") and c["due"] == r["due"] else 0)))
-                    if any(c["verdict"] == "submitted" for c in pool[:3]):
+                    if pool:
                         out["needs_match"].append({"db": r["db"], "url": r.get("url"), "name": r["name"], "course": r.get("course"),
-                                                   "notion_due": r.get("due"), "candidates": pool[:3]})
+                                                   "notion_due": r.get("due"), "attachments_empty": r.get("attachments_empty", True),
+                                                   "candidates": pool[:5]})
                     else:
-                        out["cannot_check"].append({"db": r["db"], "name": r["name"], "reason": "no Canvas link and no similar submitted assignment" if pool else "no Canvas link and nothing similar in that course"})
+                        out["cannot_check"].append({"db": r["db"], "name": r["name"], "reason": "no Canvas link and nothing similar on Canvas for that course (may not be a Canvas assignment)"})
                     continue
                 cid, aid = cands[0][0], cands[0][1]["id"]
+                out["add_link"].append({"db": r["db"], "url": r.get("url"), "name": r["name"],
+                                        "canvas_url": f"{BASE}/courses/{cid}/assignments/{aid}",
+                                        "attachments_empty": r.get("attachments_empty", True)})
             a = get(f"/api/v1/courses/{cid}/assignments/{aid}?include[]=submission")
             s = a.get("submission") or {}
             cdue = ldate(a.get("due_at"))
             if r.get("due") and cdue and r["due"] != cdue:
-                out["date_mismatch"].append({"db": r["db"], "name": r["name"], "notion": r["due"], "canvas": cdue})
+                out["date_mismatch"].append({"db": r["db"], "url": r.get("url"), "name": r["name"], "notion": r["due"], "canvas": cdue})
             v, sub = verdict(a)
             if v == "uncheckable_type":
                 out["cannot_check"].append({"db": r["db"], "name": r["name"], "reason": "submission type " + ",".join(sorted(a.get("submission_types") or []))}); continue
