@@ -71,6 +71,37 @@ def name_match(a, b):
     return a.startswith(b) or b.startswith(a) or difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
 
 
+def score(a, b):
+    a, b = norm(a), norm(b)
+    if not a or not b: return 0.0
+    ta, tb = set(a.split()), set(b.split())
+    return round(max(difflib.SequenceMatcher(None, a, b).ratio(), len(ta & tb) / len(ta | tb)), 2)
+
+
+UNCHECKABLE = {"none", "on_paper", "not_graded"}
+def verdict(a):
+    """Apply the submitted rule to an assignment object that includes its submission."""
+    s = a.get("submission") or {}
+    st = set(a.get("submission_types") or [])
+    if st and not (st - UNCHECKABLE): return "uncheckable_type", None
+    if s.get("submitted_at") and s.get("workflow_state") in ("submitted", "graded", "pending_review"):
+        return "submitted", str(local(s["submitted_at"]))[:16]
+    if s.get("excused") or (s.get("score") is not None and not s.get("submitted_at")):
+        return "excused_or_graded_unsubmitted", None
+    return "not_submitted", None
+
+
+def maybe_existing(rows, code, title, due):
+    """Linkless Notion rows in the same course that might already be this Canvas item."""
+    out = []
+    for r in rows:
+        if parse_link(r.get("link")) or r.get("course") not in (code, None): continue
+        sc = score(r["name"], title)
+        if sc >= 0.4 or (due and r.get("due") == due):
+            out.append({"url": r.get("url"), "name": r["name"], "due": r.get("due"), "done": r.get("done"), "similarity": sc})
+    return sorted(out, key=lambda x: -x["similarity"])[:3]
+
+
 def parse_link(link):
     link = urllib.parse.unquote(urllib.parse.unquote(link or ""))
     m = re.search(r"/courses/(\d+)/(assignments|quizzes|discussion_topics)/(\d+)", link)
@@ -108,8 +139,8 @@ def assignment_id_for(kind, cid, pid):
 
 def scan(rows):
     out = {"today": TODAY, "new_A": [], "new_B": [], "mark_done": [], "cannot_check": [],
-           "report_excused_or_graded_unsubmitted": [], "date_mismatch": [], "edd_past_due_not_added": [],
-           "backfill_candidates": [], "errors": []}
+           "report_excused_or_graded_unsubmitted": [], "date_mismatch": [], "edd_past_due_not_added": [], "needs_match": [],
+           "errors": []}
     crs = courses()
     A = [r for r in rows if r["db"] == "A"]
     B = [r for r in rows if r["db"] == "B"]
@@ -134,8 +165,11 @@ def scan(rows):
             if not pl and r.get("course") in (code, None) and name_match(r["name"], title):
                 hit = True; break
         if not hit:
-            out["new_A"].append({"key": f"{kind}:{cid}:{pid}", "title": title, "course": code,
-                                 "type": type_for(title), "due": ldate(p.get("due_at") or it.get("plannable_date"))})
+            due = ldate(p.get("due_at") or it.get("plannable_date"))
+            e = {"key": f"{kind}:{cid}:{pid}", "title": title, "course": code, "type": type_for(title), "due": due}
+            me = maybe_existing(A, code, title, due)
+            if me: e["maybe_existing"] = me
+            out["new_A"].append(e)
 
     # ---- Part B: EDD assignments ----
     edd = next((i for i, n in crs.items() if n.strip().lower() == "engineering design and dev"), None)
@@ -149,6 +183,8 @@ def scan(rows):
                       (not parse_link(r.get("link")) and name_match(r["name"], a["name"])) for r in B)
             if hit: continue
             entry = {"key": f"assignment:{edd}:{a['id']}", "title": a["name"].strip(), "due": due}
+            me = maybe_existing(B, None, a["name"], due)
+            if me: entry["maybe_existing"] = me
             if due is None or due >= TODAY: out["new_B"].append(entry)
             elif (datetime.fromisoformat(TODAY) - datetime.fromisoformat(due)).days <= 14:
                 out["edd_past_due_not_added"].append(entry)
@@ -172,25 +208,36 @@ def scan(rows):
                     same = [c for c in cands if ldate(c[1].get("due_at")) == r["due"]]
                     if len(same) == 1: cands = same
                 if len(cands) != 1:
-                    out["cannot_check"].append({"db": r["db"], "name": r["name"],
-                                                "reason": "no Canvas link and " + ("no name match" if not cands else "several name matches")}); continue
+                    pool = []
+                    for ccid, cn in crs.items():
+                        if r.get("course") and code_for(cn) != r["course"]: continue
+                        for a in course_assignments(ccid):
+                            sc = score(r["name"], a["name"]); d = ldate(a.get("due_at"))
+                            if sc >= 0.3 or (r.get("due") and d == r["due"]):
+                                v, sub = verdict(a)
+                                pool.append({"key": f"assignment:{ccid}:{a['id']}", "title": a["name"].strip(), "course_name": cn,
+                                             "due": d, "similarity": sc, "verdict": v, "submitted_at": sub})
+                    pool.sort(key=lambda c: -(c["similarity"] + (0.3 if r.get("due") and c["due"] == r["due"] else 0)))
+                    if any(c["verdict"] == "submitted" for c in pool[:3]):
+                        out["needs_match"].append({"db": r["db"], "url": r.get("url"), "name": r["name"], "course": r.get("course"),
+                                                   "notion_due": r.get("due"), "candidates": pool[:3]})
+                    else:
+                        out["cannot_check"].append({"db": r["db"], "name": r["name"], "reason": "no Canvas link and no similar submitted assignment" if pool else "no Canvas link and nothing similar in that course"})
+                    continue
                 cid, aid = cands[0][0], cands[0][1]["id"]
             a = get(f"/api/v1/courses/{cid}/assignments/{aid}?include[]=submission")
             s = a.get("submission") or {}
             cdue = ldate(a.get("due_at"))
             if r.get("due") and cdue and r["due"] != cdue:
                 out["date_mismatch"].append({"db": r["db"], "name": r["name"], "notion": r["due"], "canvas": cdue})
-            stypes = set(a.get("submission_types") or [])
-            if stypes & {"none", "on_paper", "not_graded"} and not (stypes - {"none", "on_paper", "not_graded"}):
-                out["cannot_check"].append({"db": r["db"], "name": r["name"], "reason": "submission type " + ",".join(sorted(stypes))}); continue
-            if s.get("submitted_at") and s.get("workflow_state") in ("submitted", "graded", "pending_review"):
-                out["mark_done"].append({"db": r["db"], "url": r.get("url"), "name": r["name"], "course": r.get("course"),
-                                         "submitted_at": str(local(s["submitted_at"]))[:16]})
-            elif s.get("excused") or (s.get("score") is not None and not s.get("submitted_at")):
+            v, sub = verdict(a)
+            if v == "uncheckable_type":
+                out["cannot_check"].append({"db": r["db"], "name": r["name"], "reason": "submission type " + ",".join(sorted(a.get("submission_types") or []))}); continue
+            if v == "submitted":
+                out["mark_done"].append({"db": r["db"], "url": r.get("url"), "name": r["name"], "course": r.get("course"), "submitted_at": sub})
+            elif v == "excused_or_graded_unsubmitted":
                 out["report_excused_or_graded_unsubmitted"].append({"db": r["db"], "name": r["name"],
                                                                     "excused": bool(s.get("excused")), "score": s.get("score")})
-            if (r.get("due") or "") >= TODAY and not r.get("has_body", True):
-                out["backfill_candidates"].append({"db": r["db"], "url": r.get("url"), "key": f"assignment:{cid}:{aid}"})
         except Exception as e:
             out["errors"].append(f"{r['name']}: {e}")
     out["rows_checked"] = sum(1 for r in rows if not r.get("done"))
